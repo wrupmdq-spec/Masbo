@@ -575,7 +575,7 @@ export default function MasBoronatOps() {
     } else {
       refreshAll(false);
     }
-    const iv = setInterval(() => refreshAll(false), 2500);
+    const iv = setInterval(() => { if (document.visibilityState === "visible") refreshAll(false); }, 60000);
     const onVisible = () => { if (document.visibilityState === "visible") refreshAll(false); };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", onVisible);
@@ -615,7 +615,7 @@ export default function MasBoronatOps() {
       setMyNotifications(list);
     };
     loadNotifs();
-    const iv = setInterval(loadNotifs, 10000);
+    const iv = setInterval(() => { if (document.visibilityState === "visible") loadNotifs(); }, 60000);
     return () => clearInterval(iv);
   }, [session, role]);
 
@@ -3962,7 +3962,7 @@ function StaffPanel({ adminEmail }) {
 
   useEffect(() => {
     load();
-    const iv = setInterval(load, 30000);
+    const iv = setInterval(() => { if (document.visibilityState === "visible") load(); }, 120000);
     return () => clearInterval(iv);
   }, [load]);
 
@@ -4066,7 +4066,7 @@ function DirectivasPanel({ adminEmail, prefillNotification, onPrefillConsumed })
     fetchStaffDirectory().then((res) => setStaff(res.items));
     fetchAllNotifications().then(setLog);
   }, []);
-  useEffect(() => { load(); const iv = setInterval(load, 15000); return () => clearInterval(iv); }, [load]);
+  useEffect(() => { load(); const iv = setInterval(() => { if (document.visibilityState === "visible") load(); }, 120000); return () => clearInterval(iv); }, [load]);
 
   const send = async (targetUserId, targetEmail, message) => {
     await sendNotification(targetUserId, targetEmail, message, adminEmail);
@@ -4523,7 +4523,7 @@ function AdminModule({ rooms, stays, bookings, tickets, salones, expenses, persi
 
   useEffect(() => {
     loadLog();
-    const iv = setInterval(loadLog, 5000);
+    const iv = setInterval(() => { if (document.visibilityState === "visible") loadLog(); }, 60000);
     return () => clearInterval(iv);
   }, [loadLog]);
 
