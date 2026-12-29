@@ -218,10 +218,11 @@ const SAFETY_ROW_LIMIT = 20000;
 // Por eso se lee por páginas de 1000, con orden estable por id, hasta traer TODAS las filas.
 // (Sin esto, al pasar de 1000 filas las nuevas "desaparecían" de la lista.)
 const PAGE_SIZE = 1000;
-async function fetchTable(table, fromDb, orderBy) {
+async function fetchTable(table, fromDb, orderBy, filter) {
   const all = [];
   for (let from = 0; from < SAFETY_ROW_LIMIT; from += PAGE_SIZE) {
     let query = supabase.from(table).select("*");
+    if (filter) query = filter(query);
     query = orderBy ? query.order(orderBy).order("id") : query.order("id");
     const { data, error } = await query.range(from, from + PAGE_SIZE - 1);
     if (error) throw error;
@@ -376,7 +377,45 @@ const stayFromDb = (row) => ({
   groupId: row.group_id, checkoutProcessed: row.checkout_processed,
 });
 export const fetchStays = () => fetchTable("stays", stayFromDb);
-export const syncStays = (prev, next) => syncTable("stays", prev, next, stayToDb);
+
+// Solo las estancias recientes (check_out >= cutoff, "YYYY-MM-DD"). Es la carga periódica.
+export const fetchStaysRecent = (cutoff) => fetchTable("stays", stayFromDb, undefined, (q) => q.gte("check_out", cutoff));
+
+// Lee solo estas estancias (para verificar un guardado sin descargar toda la tabla).
+export async function fetchStaysByIds(ids) {
+  const found = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const { data, error } = await supabase.from("stays").select("id").in("id", ids.slice(i, i + 100));
+    if (error) throw error;
+    found.push(...(data || []).map((r) => r.id));
+  }
+  return found;
+}
+
+// Guardado de estancias. IMPORTANTE: NUNCA borra por omisión. Solo borra los ids que se
+// indican EXPLÍCITAMENTE en deleteIds. Así una lista parcial (solo estancias recientes)
+// jamás puede provocar el borrado de estancias antiguas que no se han descargado.
+// Devuelve los ids que se han escrito (insertados o modificados).
+export async function syncStays(prev, next, deleteIds = []) {
+  const prevById = Object.fromEntries((prev || []).map((r) => [r.id, r]));
+  const toUpsert = (next || []).filter((r) => JSON.stringify(r) !== JSON.stringify(prevById[r.id]));
+  if (toUpsert.length > 0) {
+    const rowsDb = toUpsert.map(stayToDb);
+    const { data, error } = await supabase.from("stays").upsert(rowsDb).select("id");
+    if (error) throw error;
+    if ((data || []).length !== rowsDb.length) {
+      throw new Error(`La base de datos solo aceptó ${(data || []).length} de ${rowsDb.length} registro(s) en "stays". Probable bloqueo por permisos (RLS) o regla de la tabla.`);
+    }
+  }
+  if (deleteIds.length > 0) {
+    const { data, error } = await supabase.from("stays").delete().in("id", deleteIds).select("id");
+    if (error) throw error;
+    if ((data || []).length !== deleteIds.length) {
+      throw new Error(`No se pudieron borrar ${deleteIds.length - (data || []).length} registro(s) en "stays" (permisos).`);
+    }
+  }
+  return toUpsert.map((r) => r.id);
+}
 
 const bookingToDb = (b) => ({
   id: b.id, stay_id: b.stayId || null, guest_id: b.guestId || null, date: b.date, time_slot: b.timeSlot,
