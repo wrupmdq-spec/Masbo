@@ -304,7 +304,7 @@ export async function fetchMyNotifications(myUserId) {
     .select("*")
     .eq("target_user_id", myUserId)
     .order("created_at", { ascending: false })
-    .limit(SAFETY_ROW_LIMIT);
+    .limit(50);
   if (error) { console.error("Error leyendo directivas", error); return []; }
   return data || [];
 }
@@ -315,7 +315,7 @@ export async function fetchAllNotifications() {
     .from("staff_notifications")
     .select("*")
     .order("created_at", { ascending: false })
-    .limit(SAFETY_ROW_LIMIT);
+    .limit(50);
   if (error) { console.error("Error leyendo el registro de directivas", error); return []; }
   return data || [];
 }

@@ -528,7 +528,15 @@ export default function MasBoronatOps() {
     if (!profile) attendanceLoggedRef.current = false;
   }, [profile]);
 
-  const refreshAll = useCallback(async (initial = false) => {
+  const lastLoadRef = useRef(0);
+  const loadingRef = useRef(false);
+  const refreshAll = useCallback(async (initial = false, force = false) => {
+    if (!force) {
+      if (loadingRef.current) return;
+      if (Date.now() - lastLoadRef.current < 60000) return;
+    }
+    loadingRef.current = true;
+    lastLoadRef.current = Date.now();
     setSyncing(true);
     try {
       const [r, st, b, t, ev, hs, sal, exp] = await Promise.all([
@@ -563,6 +571,7 @@ export default function MasBoronatOps() {
       failCountRef.current += 1;
       if (failCountRef.current >= 2) setConnectionIssue(true);
     }
+    loadingRef.current = false;
     setSyncing(false);
   }, []);
 
@@ -575,14 +584,12 @@ export default function MasBoronatOps() {
     } else {
       refreshAll(false);
     }
-    const iv = setInterval(() => { if (document.visibilityState === "visible") refreshAll(false); }, 60000);
+    const iv = setInterval(() => { if (document.visibilityState === "visible") refreshAll(false); }, 300000);
     const onVisible = () => { if (document.visibilityState === "visible") refreshAll(false); };
     document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("focus", onVisible);
     return () => {
       clearInterval(iv);
       document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("focus", onVisible);
     };
     // Ojo: dependemos del id de usuario y del rol (valores estables), NO del objeto
     // "session" completo — Supabase genera una referencia nueva de "session" cada vez
@@ -615,7 +622,7 @@ export default function MasBoronatOps() {
       setMyNotifications(list);
     };
     loadNotifs();
-    const iv = setInterval(() => { if (document.visibilityState === "visible") loadNotifs(); }, 60000);
+    const iv = setInterval(() => { if (document.visibilityState === "visible") loadNotifs(); }, 300000);
     return () => clearInterval(iv);
   }, [session, role]);
 
@@ -833,7 +840,7 @@ export default function MasBoronatOps() {
   return (
     <div className="min-h-screen bg-stone-50 font-sans">
       <TopBar
-        role={role} email={session.user.email} lastSync={lastSync} syncing={syncing} onRefresh={() => refreshAll(false)}
+        role={role} email={session.user.email} lastSync={lastSync} syncing={syncing} onRefresh={() => refreshAll(false, true)}
         myNotifications={myNotifications}
         onMarkNotificationDone={async (id) => {
           await updateNotificationStatus(id, "Cumplido");
@@ -1007,8 +1014,9 @@ function TopBar({ role, email, lastSync, syncing, onRefresh, myNotifications, on
               </div>
             )}
           </div>
-          <button onClick={onRefresh} className="p-2 rounded-full hover:bg-[#463b2a] text-[#c4baab]" title={t("refresh")}>
+          <button onClick={onRefresh} className="p-2 rounded-full hover:bg-[#463b2a] text-[#c4baab] flex items-center" title={t("refresh")}>
             <RefreshCw size={16} className={syncing ? "animate-spin" : ""} />
+            <span className="ml-1 text-xs">Actualizar</span>
           </button>
           <div className="text-right hidden sm:block">
             <div className="text-xs font-medium">{roleLabel}</div>
@@ -4066,7 +4074,7 @@ function DirectivasPanel({ adminEmail, prefillNotification, onPrefillConsumed })
     fetchStaffDirectory().then((res) => setStaff(res.items));
     fetchAllNotifications().then(setLog);
   }, []);
-  useEffect(() => { load(); const iv = setInterval(() => { if (document.visibilityState === "visible") load(); }, 120000); return () => clearInterval(iv); }, [load]);
+  useEffect(() => { load(); const iv = setInterval(() => { if (document.visibilityState === "visible") load(); }, 300000); return () => clearInterval(iv); }, [load]);
 
   const send = async (targetUserId, targetEmail, message) => {
     await sendNotification(targetUserId, targetEmail, message, adminEmail);
