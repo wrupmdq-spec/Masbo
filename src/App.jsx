@@ -13,7 +13,7 @@ import {
 import {
   supabase, getProfile, logAction, fetchAuditLog, requestBackup, fetchStaffDirectory, adminResetPassword,
   recordDailyLogin, fetchDailyLogins,
-  fetchRooms, syncRooms, fetchStays, syncStays, fetchBookings, syncBookings,
+  fetchRooms, syncRooms, fetchStays, fetchStaysRecent, fetchStaysByIds, syncStays, fetchBookings, syncBookings,
   fetchTickets, syncTickets, fetchEvents, syncEvents, fetchSalones, syncSalones,
   fetchExpenses, syncExpenses, fetchHotelStatus, saveHotelStatus,
   fetchGuests, resolveGuestId, saveGuestNotes, fetchGuestById, askAssistant,
@@ -464,6 +464,21 @@ function MoneyField({ label, value, onChange }) {
 /* ---------------------------------------------------------------------- */
 
 // Aviso visible en pantalla (no se puede bloquear como window.alert). kind: "info" | "ok" | "error"
+// Carga periódica de estancias: solo las que terminan hace 30 días o después.
+// El histórico completo se carga bajo demanda (ensureHistory).
+const stayCutoff = () => addDays(todayStr(), -30);
+function mergeRecentStays(prev, recent, historyLoaded, cutoff) {
+  if (!historyLoaded || !prev) return recent;
+  return [...prev.filter((s) => (s.checkOut || "") < cutoff), ...recent];
+}
+
+// Pantalla de carga para los módulos que necesitan el histórico completo (no calculan con datos parciales).
+function HistoryGate({ ready, ensure, children }) {
+  useEffect(() => { ensure(); }, []); // eslint-disable-line
+  if (!ready) return <p className="text-sm text-stone-400 italic p-4">Cargando el histórico de estancias…</p>;
+  return children;
+}
+
 function showToast(msg, kind = "info") {
   try {
     let box = document.getElementById("mb-toast");
@@ -528,6 +543,26 @@ export default function MasBoronatOps() {
     if (!profile) attendanceLoggedRef.current = false;
   }, [profile]);
 
+  const historyLoadedRef = useRef(false);
+  const historyPromiseRef = useRef(null);
+  const [historyReady, setHistoryReady] = useState(false);
+  const ensureHistory = useCallback(() => {
+    if (historyLoadedRef.current) return Promise.resolve();
+    if (historyPromiseRef.current) return historyPromiseRef.current;
+    showToast("⏳ Cargando el histórico de estancias…", "info");
+    historyPromiseRef.current = fetchStays()
+      .then((full) => {
+        const cutoff = stayCutoff();
+        // Lo reciente se queda como esté en pantalla (puede haber cambios más nuevos); se añade lo antiguo.
+        setStays((cur) => [...full.filter((s) => (s.checkOut || "") < cutoff), ...(cur || []).filter((s) => (s.checkOut || "") >= cutoff)]);
+        historyLoadedRef.current = true;
+        setHistoryReady(true);
+      })
+      .catch((e) => { console.error("Error cargando histórico", e); showToast("⚠️ No se pudo cargar el histórico. Inténtalo de nuevo.", "error"); })
+      .finally(() => { historyPromiseRef.current = null; });
+    return historyPromiseRef.current;
+  }, []);
+
   const lastLoadRef = useRef(0);
   const loadingRef = useRef(false);
   const refreshAll = useCallback(async (initial = false, force = false) => {
@@ -540,7 +575,7 @@ export default function MasBoronatOps() {
     setSyncing(true);
     try {
       const [r, st, b, t, ev, hs, sal, exp] = await Promise.all([
-        fetchRooms(), fetchStays(), fetchBookings(), fetchTickets(),
+        fetchRooms(), fetchStaysRecent(stayCutoff()), fetchBookings(), fetchTickets(),
         fetchEvents(), fetchHotelStatus(), fetchSalones(), fetchExpenses(),
       ]);
       let finalRooms = [...r].sort((a, b) => (ROOM_ORDER_INDEX[a.id] ?? 999) - (ROOM_ORDER_INDEX[b.id] ?? 999));
@@ -556,7 +591,7 @@ export default function MasBoronatOps() {
         await syncSalones([], finalSalones);
       }
       setRooms(finalRooms);
-      setStays(st);
+      setStays((prev) => mergeRecentStays(prev, st, historyLoadedRef.current, stayCutoff()));
       setBookings(b);
       setTickets(t);
       setEvents(ev);
@@ -636,7 +671,8 @@ export default function MasBoronatOps() {
     setRooms(next);
     logAction({ email: session.user.email, role, module: "Limpieza / Alojamientos", action: actionOverride || "Actualizó el estado de una unidad" });
   };
-  const persistStays = async (next, actionOverride) => {
+  const persistStays = async (next, actionOverride, opts = {}) => {
+    const deleteIds = (opts && opts.deleteIds) || [];
     const withTimeout = (promise, ms, label) => Promise.race([
       promise,
       new Promise((_, rej) => setTimeout(() => rej(new Error("Tiempo agotado (" + Math.round(ms / 1000) + "s) en: " + label)), ms)),
@@ -661,13 +697,20 @@ export default function MasBoronatOps() {
         withGuestIds.push(resolvedByName[key] ? { ...s, guestId: resolvedByName[key] } : s);
       }
       stage = "guardando la reserva en la base de datos";
-      await withTimeout(syncStays(stays, withGuestIds), 20000, stage);
+      const writtenIds = await withTimeout(syncStays(stays, withGuestIds, deleteIds), 20000, stage);
       stage = "verificando que la reserva quedó en la base de datos";
-      const fresh = await withTimeout(fetchStays(), 20000, stage);
-      const freshIds = new Set(fresh.map((r) => r.id));
-      const missing = withGuestIds.filter((r) => !freshIds.has(r.id));
-      if (missing.length > 0) throw new Error(`${missing.length} reserva(s) no aparecen en la base de datos tras guardar (id ${missing[0].id}).`);
-      setStays(withGuestIds);
+      const foundIds = new Set(await withTimeout(fetchStaysByIds(writtenIds), 20000, stage));
+      const missing = writtenIds.filter((id) => !foundIds.has(id));
+      if (missing.length > 0) throw new Error(`${missing.length} reserva(s) no aparecen en la base de datos tras guardar (id ${missing[0]}).`);
+      // Se aplica sobre el estado ACTUAL (puede haber cambiado durante el guardado), por id:
+      // nunca se sustituye la lista entera, para no perder estancias cargadas entretanto.
+      const byId = new Map(withGuestIds.map((r) => [r.id, r]));
+      const del = new Set(deleteIds);
+      setStays((cur) => {
+        const base = (cur || []).filter((r) => !del.has(r.id)).map((r) => byId.get(r.id) || r);
+        const have = new Set(base.map((r) => r.id));
+        return [...base, ...withGuestIds.filter((r) => !have.has(r.id) && !del.has(r.id))];
+      });
       showToast("✅ Guardado correctamente", "ok");
       try { logAction({ email: session.user.email, role, module: "Hospedaje", action }); } catch (e) { console.error(e); }
     } catch (err) {
@@ -873,7 +916,7 @@ export default function MasBoronatOps() {
         )}
         {cfg.tabs.includes("guests") && (
           <div className={tab === "guests" ? "" : "hidden"}>
-            <GuestsModule rooms={rooms} stays={stays} persistStays={persistStays} editable={canEdit("guests")} deletable={canDelete(role, "guests")} hotelClosed={hotelStatus.closed && role !== "admin"} />
+            <GuestsModule rooms={rooms} stays={stays} persistStays={persistStays} ensureHistory={ensureHistory} editable={canEdit("guests")} deletable={canDelete(role, "guests")} hotelClosed={hotelStatus.closed && role !== "admin"} />
           </div>
         )}
         {cfg.tabs.includes("restaurant") && (
@@ -909,12 +952,12 @@ export default function MasBoronatOps() {
         )}
         {cfg.tabs.includes("planning") && (
           <div className={tab === "planning" ? "" : "hidden"}>
-            <PlanningModule stays={stays} bookings={bookings} events={events} />
+            <PlanningModule stays={stays} bookings={bookings} events={events} ensureHistory={ensureHistory} />
           </div>
         )}
         {cfg.tabs.includes("planningGeneral") && (
           <div className={tab === "planningGeneral" ? "" : "hidden"}>
-            <PlanningGeneralModule rooms={rooms} stays={stays} persistStays={persistStays} editable={role === "admin" || role === "reception"} />
+            <PlanningGeneralModule rooms={rooms} stays={stays} persistStays={persistStays} ensureHistory={ensureHistory} editable={role === "admin" || role === "reception"} />
           </div>
         )}
         {role === "admin" && (
@@ -922,6 +965,7 @@ export default function MasBoronatOps() {
             <AdminModule
               rooms={rooms} stays={stays} bookings={bookings} tickets={tickets} salones={salones} expenses={expenses}
               persistExpenses={persistExpenses} persistStays={persistStays} hotelStatus={hotelStatus} persistHotelStatus={persistHotelStatus}
+              historyReady={historyReady} ensureHistory={ensureHistory}
               email={session.user.email}
               prefillNotification={pendingAction?.type === "send_notification" ? pendingAction.fields : null}
               onPrefillConsumed={() => setPendingAction(null)}
@@ -1168,7 +1212,7 @@ function Dashboard({ rooms, stays, bookings, tickets, events, setTab }) {
 /* Huéspedes / Alojamientos — reservas múltiples por unidad                 */
 /* ---------------------------------------------------------------------- */
 
-function GuestsModule({ rooms, stays, persistStays, editable, deletable, hotelClosed }) {
+function GuestsModule({ rooms, stays, persistStays, editable, deletable, hotelClosed, ensureHistory }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState("Todos");
@@ -1184,6 +1228,8 @@ function GuestsModule({ rooms, stays, persistStays, editable, deletable, hotelCl
   const [showBulkEdit, setShowBulkEdit] = useState(false);
   const [pendingDrafts, setPendingDrafts] = useState([]);
   const [profileGuest, setProfileGuest] = useState(null); // { id, name } | null
+  // El histórico completo solo se descarga si se busca, se filtra por estado distinto de "Activas" o se abre una ficha.
+  useEffect(() => { if (query || statusFilter !== "Activas" || profileGuest) ensureHistory(); }, [query, statusFilter, profileGuest]); // eslint-disable-line
 
   // Cuenta cuántas veces se ha alojado cada huésped, para detectar visitas repetidas
   const visitKey = (s) => s.guestId || (s.guestName || "").trim().toLowerCase();
@@ -1234,7 +1280,7 @@ function GuestsModule({ rooms, stays, persistStays, editable, deletable, hotelCl
     setEditingStay(null);
     scanDrafts();
   };
-  const remove = async (id) => { await persistStays(stays.filter((s) => s.id !== id)); };
+  const remove = async (id) => { await persistStays(stays.filter((s) => s.id !== id), undefined, { deleteIds: [id] }); };
   const saveGroup = async (newStays) => {
     try { await persistStays([...stays, ...newStays]); } catch { return; }
     setShowGroupModal(false);
@@ -2980,10 +3026,11 @@ function shiftMonth(ym, delta) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function PlanningModule({ stays, bookings, events }) {
+function PlanningModule({ stays, bookings, events, ensureHistory }) {
   const { t, lang } = useTranslation();
   const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
   const [selectedDate, setSelectedDate] = useState(null);
+  useEffect(() => { if (month < todayStr().slice(0, 7)) ensureHistory(); }, [month]); // eslint-disable-line
 
   const [year, mon] = month.split("-").map(Number);
   const firstOfMonth = new Date(year, mon - 1, 1);
@@ -3180,9 +3227,10 @@ function stayBarTone(s, colorIndex) {
   return { bg: ROW_PALETTE[colorIndex % ROW_PALETTE.length], text: "#fff" };
 }
 
-function PlanningGeneralModule({ rooms, stays, persistStays, editable }) {
+function PlanningGeneralModule({ rooms, stays, persistStays, editable, ensureHistory }) {
   const { t, lang } = useTranslation();
   const [windowStart, setWindowStart] = useState(todayStr());
+  useEffect(() => { if (windowStart < stayCutoff()) ensureHistory(); }, [windowStart]); // eslint-disable-line
   const [daysToShow, setDaysToShow] = useState(21);
   const [typeFilter, setTypeFilter] = useState("Todos");
   const [query, setQuery] = useState("");
@@ -4513,7 +4561,7 @@ const ADMIN_SUBTABS = [
   { key: "actividad", label: "admintab_actividad" },
 ];
 
-function AdminModule({ rooms, stays, bookings, tickets, salones, expenses, persistExpenses, persistStays, hotelStatus, persistHotelStatus, email, prefillNotification, onPrefillConsumed }) {
+function AdminModule({ rooms, stays, bookings, tickets, salones, expenses, persistExpenses, persistStays, hotelStatus, persistHotelStatus, historyReady, ensureHistory, email, prefillNotification, onPrefillConsumed }) {
   const { t } = useTranslation();
   const [log, setLog] = useState(null);
   const [confirming, setConfirming] = useState(null); // "close" | "open" | null
@@ -4651,9 +4699,9 @@ function AdminModule({ rooms, stays, bookings, tickets, salones, expenses, persi
           onPrefillConsumed={onPrefillConsumed}
         />
       )}
-      {subtab === "finanzas" && <FinanceModule stays={stays} bookings={bookings} expenses={expenses} persistExpenses={persistExpenses} email={email} />}
+      {subtab === "finanzas" && <HistoryGate ready={historyReady} ensure={ensureHistory}><FinanceModule stays={stays} bookings={bookings} expenses={expenses} persistExpenses={persistExpenses} email={email} /></HistoryGate>}
 
-      {subtab === "hospedaje" && <OccupancyStats rooms={rooms} stays={stays} />}
+      {subtab === "hospedaje" && <HistoryGate ready={historyReady} ensure={ensureHistory}><OccupancyStats rooms={rooms} stays={stays} /></HistoryGate>}
       {subtab === "restaurante" && <RestaurantStats bookings={bookings} />}
       {subtab === "limpieza" && <HousekeepingStats rooms={rooms} auditLog={log || []} />}
       {subtab === "mantenimiento" && <MaintenanceStats tickets={tickets} salones={salones} auditLog={log || []} />}
